@@ -1,84 +1,64 @@
-import os
+"""
+Galaxy10 dataset loader with k-means patch token labels for BEiT pretraining.
+"""
+
 import torch
-from datasets import load_dataset
-from torchvision import transforms
+import numpy as np
+from torchvision import transforms, datasets
 from torch.utils.data import DataLoader
-
-def download_and_save(dataset_name="matthieulel/galaxy10_decals", out_dir="data/galaxy10"):
-    if os.path.exists(out_dir):
-        print(f"Found existing dataset at {out_dir}, skipping download.")
-        return out_dir
-
-    print(f"Downloading {dataset_name} to {out_dir} ...")
-    ds = load_dataset(dataset_name)
-    os.makedirs(out_dir, exist_ok=True)
-
-    for split in ds.keys():
-        for i, row in enumerate(ds[split]):
-            img, label = row["image"], row["label"]
-            split_dir = os.path.join(out_dir, split, str(label))
-            os.makedirs(split_dir, exist_ok=True)
-            img.save(os.path.join(split_dir, f"{i}.png"))
-
-    print(f"Dataset saved under {out_dir}/")
-    return out_dir
+from sklearn.metrics import pairwise_distances_argmin_min
 
 
-def get_galaxy_dataloaders(img_size=224, batch_size=64, num_workers=4, local_dir="data/galaxy10", seed=42):
-    local_dir = download_and_save(out_dir=local_dir)
+def get_codebook(path: str = "codebook.npy") -> np.ndarray:
+    return np.load(path)
 
-    ds = load_dataset("imagefolder", data_dir=local_dir)
 
-    transform_ssl = transforms.Compose([
-        transforms.Resize((img_size, img_size)),
-        transforms.RandomResizedCrop(img_size, scale=(0.8, 1.0)),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize([0.5]*3, [0.5]*3),
-    ])
+def patches_to_ids(img: torch.Tensor, codebook: np.ndarray, patch_size: int = 16) -> np.ndarray:
+    """Convert image patches into nearest codebook indices."""
+    unfold = torch.nn.Unfold(kernel_size=patch_size, stride=patch_size)
+    patches = unfold(img.unsqueeze(0))  # [1, C*ps*ps, num_patches]
+    patches = patches.squeeze(0).transpose(0, 1).cpu().numpy()
+    ids, _ = pairwise_distances_argmin_min(patches, codebook)
+    return ids.astype(np.int64)
 
-    transform_lp = transforms.Compose([
-        transforms.Resize((img_size, img_size)),
+
+class GalaxyDatasetSSL(datasets.ImageFolder):
+    """Dataset for SSL pretraining (returns images + patch-level token labels)."""
+    def __init__(self, root: str, codebook: np.ndarray, img_size: int = 224):
+        self.codebook = codebook
+        tfm = transforms.Compose([
+            transforms.RandomResizedCrop(img_size, scale=(0.6, 1.0)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ColorJitter(0.2, 0.2, 0.2, 0.1),
+            transforms.ToTensor(),
+        ])
+        super().__init__(root, transform=tfm)
+
+    def __getitem__(self, idx: int):
+        img, _ = super().__getitem__(idx)
+        patch_ids = patches_to_ids(img, self.codebook)
+        return {
+            "pixel_values": img,
+            "labels": torch.tensor(patch_ids, dtype=torch.long),
+        }
+
+
+def get_galaxy_dataloaders(img_size=224, batch_size=128, num_workers=4, codebook_path="codebook.npy"):
+    codebook = get_codebook(codebook_path)
+
+    tfm_sup = transforms.Compose([
+        transforms.Resize(img_size),
         transforms.CenterCrop(img_size),
         transforms.ToTensor(),
-        transforms.Normalize([0.5]*3, [0.5]*3),
     ])
 
-    # SSL pretraining: whole train split, unlabeled
-    ds_ssl = ds["train"].with_transform(lambda x: {
-        "pixel_values": torch.stack([transform_ssl(img) for img in x["image"]]),
-        "label": torch.tensor(x["label"]),
-    })
+    train_ssl = GalaxyDatasetSSL("data/galaxy10/train", codebook, img_size)
+    train_sup = datasets.ImageFolder("data/galaxy10/train", transform=tfm_sup)
+    val_sup   = datasets.ImageFolder("data/galaxy10/val", transform=tfm_sup)
+    test_sup  = datasets.ImageFolder("data/galaxy10/test", transform=tfm_sup)
 
-    # For linear probing: split train into train/val
-    ds_split = ds["train"].train_test_split(test_size=0.2, seed=seed, shuffle=True)
-
-    ds_probe_train = ds_split["train"].with_transform(lambda x: {
-        "pixel_values": torch.stack([transform_lp(img) for img in x["image"]]),
-        "label": torch.tensor(x["label"]),
-    })
-    ds_probe_val = ds_split["test"].with_transform(lambda x: {
-        "pixel_values": torch.stack([transform_lp(img) for img in x["image"]]),
-        "label": torch.tensor(x["label"]),
-    })
-
-    # Official test split (never used in training)
-    ds_probe_test = ds["test"].with_transform(lambda x: {
-        "pixel_values": torch.stack([transform_lp(img) for img in x["image"]]),
-        "label": torch.tensor(x["label"]),
-    })
-
-    # Dataloaders
-    dl_ssl = DataLoader(ds_ssl, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    dl_probe_train = DataLoader(ds_probe_train, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    dl_probe_val = DataLoader(ds_probe_val, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    dl_probe_test = DataLoader(ds_probe_test, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-
-    return dl_ssl, dl_probe_train, dl_probe_val, dl_probe_test
-    
-
-if __name__ == "__main__":
-    dl_ssl, dl_train, dl_test = get_galaxy_dataloaders()
-    batch = next(iter(dl_ssl))
-    print("SSL batch pixel_values:", batch["pixel_values"].shape)  # (B, C, H, W)
-    print("SSL batch labels:", batch["label"][:5])
+    dl_ssl   = DataLoader(train_ssl, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    dl_train = DataLoader(train_sup, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    dl_val   = DataLoader(val_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    dl_test  = DataLoader(test_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    return dl_ssl, dl_train, dl_val, dl_test
