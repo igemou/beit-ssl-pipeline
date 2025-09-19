@@ -9,3 +9,4 @@ pyyaml
 tqdm
 scikit-learn   
 matplotlib
+pytorch-lightning
