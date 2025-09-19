@@ -1,0 +1,7 @@
+seed: 42
+image_size: 224
+batch_size: 128
+num_workers: 4
+lr_probe: 0.1
+epochs_probe: 50
+fp16: false
