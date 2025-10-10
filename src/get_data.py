@@ -1,92 +1,129 @@
-"""
-Galaxy10 dataset loader with k-means patch token labels for BEiT pretraining.
-"""
-
 import torch
+import os
 import numpy as np
 from torchvision import transforms, datasets
-from sklearn.metrics import pairwise_distances_argmin_min
 from torch.utils.data import DataLoader, random_split
+from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
+from PIL import Image
 
-
-def get_codebook(path: str = "codebook.npy") -> np.ndarray:
-    """Load pre-computed k-means codebook of patch embeddings."""
+def get_codebook(path: str) -> np.ndarray:
+    """Load a pre-computed codebook from a .npy file."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Codebook file not found at: {path}")
     return np.load(path)
-
-
-def patches_to_ids(img: torch.Tensor, codebook: np.ndarray, patch_size: int = 16) -> np.ndarray:
+    
+class GalaxyDataset(datasets.ImageFolder):
     """
-    Convert image patches into nearest codebook indices.
-    img: torch.Tensor, shape [C, H, W], values in [0, 1].
-    Returns: np.ndarray of shape [num_patches].
+    A unified dataset class that handles data for both pre-training and linear probing.
     """
-    unfold = torch.nn.Unfold(kernel_size=patch_size, stride=patch_size)
-    patches = unfold(img.unsqueeze(0))  # [1, C*ps*ps, num_patches]
-    patches = patches.squeeze(0).transpose(0, 1).cpu().numpy()  # [num_patches, C*ps*ps]
-    ids, _ = pairwise_distances_argmin_min(patches, codebook)
-    return ids.astype(np.int64)
+    def __init__(self, root: str, img_size: int, label_dir: str = None, task: str = 'probing_train'):
+        super().__init__(root, transform=None)
+        self.label_dir = label_dir
+        self.task = task
 
-
-class GalaxyDatasetSSL(datasets.ImageFolder):
-    """
-    Dataset for SSL pretraining.
-    Returns images + patch-level token labels (from codebook).
-    """
-
-    def __init__(self, root: str, codebook: np.ndarray, img_size: int = 224):
-        self.codebook = codebook
-        tfm = transforms.Compose([
-            transforms.RandomResizedCrop(img_size, scale=(0.6, 1.0)),
-            transforms.RandomHorizontalFlip(),
-            transforms.ColorJitter(0.2, 0.2, 0.2, 0.1),
-            transforms.ToTensor(),
-        ])
-        super().__init__(root, transform=tfm)
+        if self.task == 'pretraining':
+            print("[INFO] Using BEiT augmentations for masked token prediction pre-training.")
+            self.transform = transforms.Compose([
+                transforms.RandomResizedCrop(img_size, scale=(0.2, 1.0), interpolation=Image.BICUBIC),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.ColorJitter(0.4, 0.4, 0.4, 0.1),
+                transforms.RandomGrayscale(p=0.2),
+                transforms.GaussianBlur(kernel_size=23, sigma=(0.1, 2.0)),
+                transforms.RandomSolarize(threshold=128, p=0.2),
+                transforms.ToTensor(),
+                transforms.Normalize(IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD),
+            ])
+        elif self.task == 'probing_train':
+            self.transform = transforms.Compose([
+                transforms.RandomResizedCrop(img_size, scale=(0.8, 1.0)),
+                transforms.RandomHorizontalFlip(),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            ])
+        elif self.task in ['probing_val', 'probing_test']:
+            self.transform = transforms.Compose([
+                transforms.Resize(img_size),
+                transforms.CenterCrop(img_size),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            ])
 
     def __getitem__(self, idx: int):
-        img, _ = super().__getitem__(idx)  # ignore class label for SSL
-        patch_ids = patches_to_ids(img, self.codebook)
-        return {
-            "pixel_values": img,                            # [3, H, W]
-            "labels": torch.tensor(patch_ids, dtype=torch.long),  # [num_patches]
-        }
+        path, class_label = self.samples[idx]
+        pil_image = self.loader(path)
+        img_tensor = self.transform(pil_image)
 
+        if self.task == 'pretraining':
+            item = {"pixel_values": img_tensor}
+            if self.label_dir:
+                base_filename = os.path.basename(path)
+                label_name = os.path.splitext(base_filename)[0] + ".npy"
+                label_path = os.path.join(self.label_dir, label_name)
+                try:
+                    item["labels"] = torch.from_numpy(np.load(label_path))
+                except FileNotFoundError:
+                    raise FileNotFoundError(f"Pre-computed label file not found at: {label_path}")
+            return item
+        else:
+            return img_tensor, class_label
 
 def get_galaxy_dataloaders(
-    img_size=224,
-    batch_size=128,
-    num_workers=4,
-    codebook_path="codebook.npy",
-    val_split=0.2,
-    seed=42,
+    img_size: int,
+    batch_size: int,
+    num_workers: int,
+    label_dir: str = None,
+    task: str = 'probing', 
+    data_dir: str = "data/galaxy10",
 ):
     """
-    Returns dataloaders for both SSL pretraining and supervised probing.
+    Creates and returns the appropriate dataloaders based on the task.
     """
-    codebook = get_codebook(codebook_path)
+    if task == 'pretraining':
+        print("--- Setting up dataloaders for PRE-TRAINING ---")
+        full_dataset = GalaxyDataset(
+            root=f"{data_dir}/train",
+            img_size=img_size,
+            label_dir=label_dir,
+            task='pretraining'
+        )
 
-    # SSL dataset for BEiT pretraining
-    train_ssl = GalaxyDatasetSSL("data/galaxy10/train", codebook, img_size)
+        val_split = 0.05
+        val_size = int(len(full_dataset) * val_split)
+        train_size = len(full_dataset) - val_size
+        torch.manual_seed(42)
+        train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
 
-    # Supervised datasets for probing
-    tfm_sup = transforms.Compose([
-        transforms.Resize(img_size),
-        transforms.CenterCrop(img_size),
-        transforms.ToTensor(),
-    ])
-    full_train = datasets.ImageFolder("data/galaxy10/train", transform=tfm_sup)
-    test_sup   = datasets.ImageFolder("data/galaxy10/test", transform=tfm_sup)
+        print(f"[INFO] SSL Data: {train_size} train / {val_size} val samples.")
 
-    # Train/val split
-    val_size = int(len(full_train) * val_split)
-    train_size = len(full_train) - val_size
-    torch.manual_seed(seed)
-    train_sup, val_sup = random_split(full_train, [train_size, val_size])
+        dl_train = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True,
+            num_workers=num_workers, pin_memory=True,
+            persistent_workers=True if num_workers > 0 else False
+        )
 
-    # Dataloaders
-    dl_ssl   = DataLoader(train_ssl, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    dl_train = DataLoader(train_sup, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    dl_val   = DataLoader(val_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    dl_test  = DataLoader(test_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        dl_val = DataLoader(
+            val_dataset, batch_size=batch_size, shuffle=False,
+            num_workers=num_workers, pin_memory=True,
+            persistent_workers=True if num_workers > 0 else False
+        )
 
-    return dl_ssl, dl_train, dl_val, dl_test
+        return dl_train, dl_val, None, None  
+
+    elif task == 'probing':
+        train_dataset_full = GalaxyDataset(f"{data_dir}/train", img_size=img_size, task='probing_train')
+        train_size = int(0.8 * len(train_dataset_full))
+        val_size = len(train_dataset_full) - train_size
+        train_sup, val_sup = random_split(train_dataset_full, [train_size, val_size], generator=torch.Generator().manual_seed(42))
+        val_sup.dataset = GalaxyDataset(f"{data_dir}/train", img_size=img_size, task='probing_val')
+        test_sup = GalaxyDataset(f"{data_dir}/test", img_size=img_size, task='probing_test')
+
+        dl_train = DataLoader(train_sup, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+        dl_val = DataLoader(val_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+        dl_test = DataLoader(test_sup, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+
+        print(f"[INFO] Supervised Data: {len(train_sup)} train, {len(val_sup)} val, {len(test_sup)} test samples.")
+        return None, dl_train, dl_val, dl_test
+
+    else:
+        raise ValueError(f"Unknown task: {task}. Choose 'pretraining' or 'probing'.")
+
