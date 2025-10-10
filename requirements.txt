@@ -10,3 +10,6 @@ tqdm
 scikit-learn   
 matplotlib
 pytorch-lightning
+timm
+torchvision
+seaborn
