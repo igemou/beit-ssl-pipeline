@@ -6,3 +6,7 @@ __pycache__
 checkpoints
 lightning_logs
 .DS_Store
+old
+*.npy
+*.ckpt
+*.png
